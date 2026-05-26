@@ -1,167 +1,291 @@
-#!/usr/bin/env bash
-set -euo pipefail
+#!/bin/bash
 
-GITHUB_REPO="${GITHUB_REPO:-YOUR_GITHUB_USERNAME/V2bX}"
-SERVICE_NAME="V2bX"
-INSTALL_DIR="/usr/local/V2bX"
-CONFIG_DIR="/etc/V2bX"
-CONFIG_FILE="${CONFIG_DIR}/config.json"
-BIN_PATH="${INSTALL_DIR}/V2bX"
-LINK_PATH="/usr/bin/V2bX"
-TMP_DIR="/tmp/v2bx-install"
+red='\033[0;31m'
+green='\033[0;32m'
+yellow='\033[0;33m'
+plain='\033[0m'
 
-red() { printf '\033[31m%s\033[0m\n' "$*"; }
-green() { printf '\033[32m%s\033[0m\n' "$*"; }
-yellow() { printf '\033[33m%s\033[0m\n' "$*"; }
+cur_dir=$(pwd)
 
-need_root() {
-  if [ "$(id -u)" -ne 0 ]; then
-    red "请使用 root 权限运行：sudo bash install.sh"
-    exit 1
-  fi
+# check root
+[[ $EUID -ne 0 ]] && echo -e "${red}错误：${plain} 必须使用root用户运行此脚本！\n" && exit 1
+
+# check os
+if [[ -f /etc/redhat-release ]]; then
+    release="centos"
+elif cat /etc/issue | grep -Eqi "alpine"; then
+    release="alpine"
+elif cat /etc/issue | grep -Eqi "debian"; then
+    release="debian"
+elif cat /etc/issue | grep -Eqi "ubuntu"; then
+    release="ubuntu"
+elif cat /etc/issue | grep -Eqi "centos|red hat|redhat|rocky|alma|oracle linux"; then
+    release="centos"
+elif cat /proc/version | grep -Eqi "debian"; then
+    release="debian"
+elif cat /proc/version | grep -Eqi "ubuntu"; then
+    release="ubuntu"
+elif cat /proc/version | grep -Eqi "centos|red hat|redhat|rocky|alma|oracle linux"; then
+    release="centos"
+elif cat /proc/version | grep -Eqi "arch"; then
+    release="arch"
+else
+    echo -e "${red}未检测到系统版本，请联系脚本作者！${plain}\n" && exit 1
+fi
+
+arch=$(uname -m)
+
+if [[ $arch == "x86_64" || $arch == "x64" || $arch == "amd64" ]]; then
+    arch="64"
+elif [[ $arch == "aarch64" || $arch == "arm64" ]]; then
+    arch="arm64-v8a"
+elif [[ $arch == "s390x" ]]; then
+    arch="s390x"
+else
+    arch="64"
+    echo -e "${red}检测架构失败，使用默认架构: ${arch}${plain}"
+fi
+
+echo "架构: ${arch}"
+
+if [ "$(getconf WORD_BIT)" != '32' ] && [ "$(getconf LONG_BIT)" != '64' ] ; then
+    echo "本软件不支持 32 位系统(x86)，请使用 64 位系统(x86_64)，如果检测有误，请联系作者"
+    exit 2
+fi
+
+# os version
+if [[ -f /etc/os-release ]]; then
+    os_version=$(awk -F'[= ."]' '/VERSION_ID/{print $3}' /etc/os-release)
+fi
+if [[ -z "$os_version" && -f /etc/lsb-release ]]; then
+    os_version=$(awk -F'[= ."]+' '/DISTRIB_RELEASE/{print $2}' /etc/lsb-release)
+fi
+
+if [[ x"${release}" == x"centos" ]]; then
+    if [[ ${os_version} -le 6 ]]; then
+        echo -e "${red}请使用 CentOS 7 或更高版本的系统！${plain}\n" && exit 1
+    fi
+    if [[ ${os_version} -eq 7 ]]; then
+        echo -e "${red}注意： CentOS 7 无法使用hysteria1/2协议！${plain}\n"
+    fi
+elif [[ x"${release}" == x"ubuntu" ]]; then
+    if [[ ${os_version} -lt 16 ]]; then
+        echo -e "${red}请使用 Ubuntu 16 或更高版本的系统！${plain}\n" && exit 1
+    fi
+elif [[ x"${release}" == x"debian" ]]; then
+    if [[ ${os_version} -lt 8 ]]; then
+        echo -e "${red}请使用 Debian 8 或更高版本的系统！${plain}\n" && exit 1
+    fi
+fi
+
+install_base() {
+    if [[ x"${release}" == x"centos" ]]; then
+        yum install epel-release wget curl unzip tar crontabs socat ca-certificates -y >/dev/null 2>&1
+        update-ca-trust force-enable >/dev/null 2>&1
+    elif [[ x"${release}" == x"alpine" ]]; then
+        apk add wget curl unzip tar socat ca-certificates >/dev/null 2>&1
+        update-ca-certificates >/dev/null 2>&1
+    elif [[ x"${release}" == x"debian" ]]; then
+        apt-get update -y >/dev/null 2>&1
+        apt install wget curl unzip tar cron socat ca-certificates -y >/dev/null 2>&1
+        update-ca-certificates >/dev/null 2>&1
+    elif [[ x"${release}" == x"ubuntu" ]]; then
+        apt-get update -y >/dev/null 2>&1
+        apt install wget curl unzip tar cron socat -y >/dev/null 2>&1
+        apt-get install ca-certificates wget -y >/dev/null 2>&1
+        update-ca-certificates >/dev/null 2>&1
+    elif [[ x"${release}" == x"arch" ]]; then
+        pacman -Sy --noconfirm >/dev/null 2>&1
+        pacman -S --noconfirm --needed wget curl unzip tar cron socat >/dev/null 2>&1
+        pacman -S --noconfirm --needed ca-certificates wget >/dev/null 2>&1
+    fi
 }
 
-need_repo() {
-  if [ "$GITHUB_REPO" = "YOUR_GITHUB_USERNAME/V2bX" ]; then
-    red "请先把 install.sh 里的 GITHUB_REPO 改成你的 GitHub 仓库，例如：yourname/V2bX"
-    red "也可以临时这样运行：GITHUB_REPO=yourname/V2bX bash install.sh"
-    exit 1
-  fi
+# 0: running, 1: not running, 2: not installed
+check_status() {
+    if [[ ! -f /usr/local/V2bX/V2bX ]]; then
+        return 2
+    fi
+    if [[ x"${release}" == x"alpine" ]]; then
+        temp=$(service V2bX status | awk '{print $3}')
+        if [[ x"${temp}" == x"started" ]]; then
+            return 0
+        else
+            return 1
+        fi
+    else
+        temp=$(systemctl status V2bX | grep Active | awk '{print $3}' | cut -d "(" -f2 | cut -d ")" -f1)
+        if [[ x"${temp}" == x"running" ]]; then
+            return 0
+        else
+            return 1
+        fi
+    fi
 }
 
-download() {
-  local url="$1"
-  local output="$2"
-  if command -v curl >/dev/null 2>&1; then
-    curl -fL --retry 3 --connect-timeout 15 -o "$output" "$url"
-    return
-  fi
-  if command -v wget >/dev/null 2>&1; then
-    wget -O "$output" "$url"
-    return
-  fi
-  red "未找到 curl 或 wget"
-  exit 1
+install_V2bX() {
+    if [[ -e /usr/local/V2bX/ ]]; then
+        rm -rf /usr/local/V2bX/
+    fi
+
+    mkdir /usr/local/V2bX/ -p
+    cd /usr/local/V2bX/
+
+    if  [ $# == 0 ] ;then
+        last_version=$(curl -Ls "https://api.github.com/repos/666speed/V2bX/releases/latest" | grep '"tag_name":' | sed -E 's/.*"([^"]+)".*/\1/')
+        if [[ ! -n "$last_version" ]]; then
+            echo -e "${red}检测 V2bX 版本失败，可能是超出 Github API 限制，请稍后再试，或手动指定 V2bX 版本安装${plain}"
+            exit 1
+        fi
+        echo -e "检测到 V2bX 最新版本：${last_version}，开始安装"
+        wget --no-check-certificate -N --progress=bar -O /usr/local/V2bX/V2bX-linux.zip https://github.com/666speed/V2bX/releases/download/${last_version}/V2bX-linux-${arch}.zip
+        if [[ $? -ne 0 ]]; then
+            echo -e "${red}下载 V2bX 失败，请确保你的服务器能够下载 Github 的文件${plain}"
+            exit 1
+        fi
+    else
+        last_version=$1
+        url="https://github.com/666speed/V2bX/releases/download/${last_version}/V2bX-linux-${arch}.zip"
+        echo -e "开始安装 V2bX $1"
+        wget --no-check-certificate -N --progress=bar -O /usr/local/V2bX/V2bX-linux.zip ${url}
+        if [[ $? -ne 0 ]]; then
+            echo -e "${red}下载 V2bX $1 失败，请确保此版本存在${plain}"
+            exit 1
+        fi
+    fi
+
+    unzip V2bX-linux.zip
+    rm V2bX-linux.zip -f
+    chmod +x V2bX
+    mkdir /etc/V2bX/ -p
+    cp geoip.dat /etc/V2bX/
+    cp geosite.dat /etc/V2bX/
+    if [[ x"${release}" == x"alpine" ]]; then
+        rm /etc/init.d/V2bX -f
+        cat <<EOF > /etc/init.d/V2bX
+#!/sbin/openrc-run
+
+name="V2bX"
+description="V2bX"
+
+command="/usr/local/V2bX/V2bX"
+command_args="server"
+command_user="root"
+
+pidfile="/run/V2bX.pid"
+command_background="yes"
+
+depend() {
+        need net
 }
-
-detect_asset_name() {
-  local os arch arm
-  os="$(uname -s | tr '[:upper:]' '[:lower:]')"
-  arch="$(uname -m)"
-  case "$os" in
-    linux) ;;
-    *) red "当前脚本只支持 Linux"; exit 1 ;;
-  esac
-
-  case "$arch" in
-    x86_64|amd64) echo "linux-64" ;;
-    i386|i686) echo "linux-32" ;;
-    aarch64|arm64) echo "linux-arm64-v8a" ;;
-    armv5*) echo "linux-arm32-v5" ;;
-    armv6*) echo "linux-arm32-v6" ;;
-    armv7*) echo "linux-arm32-v7a" ;;
-    riscv64) echo "linux-riscv64" ;;
-    s390x) echo "linux-s390x" ;;
-    ppc64le) echo "linux-ppc64le" ;;
-    ppc64) echo "linux-ppc64" ;;
-    mips64le) echo "linux-mips64le" ;;
-    mips64) echo "linux-mips64" ;;
-    mipsle) echo "linux-mips32le" ;;
-    mips) echo "linux-mips32" ;;
-    *)
-      red "不支持的架构：$arch"
-      exit 1
-      ;;
-  esac
-}
-
-latest_version() {
-  local api_file tag
-  api_file="${TMP_DIR}/latest.json"
-  download "https://api.github.com/repos/${GITHUB_REPO}/releases/latest" "$api_file"
-  tag="$(sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$api_file" | head -n 1)"
-  if [ -z "$tag" ]; then
-    red "无法获取最新 Release，请确认仓库 ${GITHUB_REPO} 已发布 Release"
-    exit 1
-  fi
-  echo "$tag"
-}
-
-install_systemd_service() {
-  cat >/etc/systemd/system/${SERVICE_NAME}.service <<EOF
+EOF
+        chmod +x /etc/init.d/V2bX
+        rc-update add V2bX default
+        echo -e "${green}V2bX ${last_version}${plain} 安装完成，已设置开机自启"
+    else
+        rm /etc/systemd/system/V2bX.service -f
+        cat <<EOF > /etc/systemd/system/V2bX.service
 [Unit]
 Description=V2bX Service
-After=network-online.target
-Wants=network-online.target
+After=network.target nss-lookup.target
+Wants=network.target
 
 [Service]
-Type=simple
 User=root
-WorkingDirectory=${INSTALL_DIR}
-ExecStart=${BIN_PATH} server -c ${CONFIG_FILE}
-Restart=on-failure
-RestartSec=5s
-LimitNOFILE=1048576
+Group=root
+Type=simple
+LimitAS=infinity
+LimitRSS=infinity
+LimitCORE=infinity
+LimitNOFILE=999999
+WorkingDirectory=/usr/local/V2bX/
+ExecStart=/usr/local/V2bX/V2bX server
+Restart=always
+RestartSec=10
 
 [Install]
 WantedBy=multi-user.target
 EOF
-  systemctl daemon-reload
-  systemctl enable ${SERVICE_NAME}
-}
-
-main() {
-  need_root
-  need_repo
-
-  local version asset_name asset_file asset_url zip_file
-  version="${1:-${VERSION:-}}"
-  rm -rf "$TMP_DIR"
-  mkdir -p "$TMP_DIR"
-
-  if [ -z "$version" ]; then
-    version="$(latest_version)"
-  fi
-
-  asset_name="$(detect_asset_name)"
-  asset_file="V2bX-${asset_name}.zip"
-  asset_url="https://github.com/${GITHUB_REPO}/releases/download/${version}/${asset_file}"
-  zip_file="${TMP_DIR}/${asset_file}"
-
-  yellow "下载 ${asset_url}"
-  download "$asset_url" "$zip_file"
-
-  if ! command -v unzip >/dev/null 2>&1; then
-    red "未找到 unzip，请先安装 unzip 后重试"
-    exit 1
-  fi
-
-  systemctl stop ${SERVICE_NAME} >/dev/null 2>&1 || true
-
-  mkdir -p "$INSTALL_DIR" "$CONFIG_DIR"
-  unzip -o "$zip_file" -d "$INSTALL_DIR" >/dev/null
-  chmod +x "$BIN_PATH"
-  ln -sf "$BIN_PATH" "$LINK_PATH"
-
-  if [ ! -f "$CONFIG_FILE" ]; then
-    if [ -f "${INSTALL_DIR}/config.json" ]; then
-      cp "${INSTALL_DIR}/config.json" "$CONFIG_FILE"
-      yellow "已生成默认配置：${CONFIG_FILE}，请修改后再启动"
-    else
-      red "未找到默认 config.json，请手动创建 ${CONFIG_FILE}"
+        systemctl daemon-reload
+        systemctl stop V2bX
+        systemctl enable V2bX
+        echo -e "${green}V2bX ${last_version}${plain} 安装完成，已设置开机自启"
     fi
-  fi
 
-  install_systemd_service
+    if [[ ! -f /etc/V2bX/config.json ]]; then
+        cp config.json /etc/V2bX/
+        echo -e ""
+        echo -e "全新安装，请先参看教程：https://v2bx.v-50.me/，配置必要的内容"
+        first_install=true
+    else
+        if [[ x"${release}" == x"alpine" ]]; then
+            service V2bX start
+        else
+            systemctl start V2bX
+        fi
+        sleep 2
+        check_status
+        echo -e ""
+        if [[ $? == 0 ]]; then
+            echo -e "${green}V2bX 重启成功${plain}"
+        else
+            echo -e "${red}V2bX 可能启动失败，请稍后使用 V2bX log 查看日志信息，若无法启动，则可能更改了配置格式，请前往 wiki 查看：https://github.com/V2bX-project/V2bX/wiki${plain}"
+        fi
+        first_install=false
+    fi
 
-  if [ -f "$CONFIG_FILE" ]; then
-    systemctl restart ${SERVICE_NAME}
-    green "V2bX 已安装/更新到 ${version}"
-    green "查看状态：systemctl status ${SERVICE_NAME}"
-  else
-    green "V2bX 已安装到 ${INSTALL_DIR}"
-    yellow "请创建 ${CONFIG_FILE} 后执行：systemctl restart ${SERVICE_NAME}"
-  fi
+    if [[ ! -f /etc/V2bX/dns.json ]]; then
+        cp dns.json /etc/V2bX/
+    fi
+    if [[ ! -f /etc/V2bX/route.json ]]; then
+        cp route.json /etc/V2bX/
+    fi
+    if [[ ! -f /etc/V2bX/custom_outbound.json ]]; then
+        cp custom_outbound.json /etc/V2bX/
+    fi
+    if [[ ! -f /etc/V2bX/custom_inbound.json ]]; then
+        cp custom_inbound.json /etc/V2bX/
+    fi
+    curl -o /usr/bin/V2bX -Ls https://raw.githubusercontent.com/666speed/V2bX-script/master/V2bX.sh
+    chmod +x /usr/bin/V2bX
+    if [ ! -L /usr/bin/v2bx ]; then
+        ln -s /usr/bin/V2bX /usr/bin/v2bx
+        chmod +x /usr/bin/v2bx
+    fi
+    cd $cur_dir
+    rm -f install.sh
+    echo -e ""
+    echo "V2bX 管理脚本使用方法 (兼容使用V2bX执行，大小写不敏感): "
+    echo "------------------------------------------"
+    echo "V2bX              - 显示管理菜单 (功能更多)"
+    echo "V2bX start        - 启动 V2bX"
+    echo "V2bX stop         - 停止 V2bX"
+    echo "V2bX restart      - 重启 V2bX"
+    echo "V2bX status       - 查看 V2bX 状态"
+    echo "V2bX enable       - 设置 V2bX 开机自启"
+    echo "V2bX disable      - 取消 V2bX 开机自启"
+    echo "V2bX log          - 查看 V2bX 日志"
+    echo "V2bX x25519       - 生成 x25519 密钥"
+    echo "V2bX generate     - 生成 V2bX 配置文件"
+    echo "V2bX update       - 更新 V2bX"
+    echo "V2bX update x.x.x - 更新 V2bX 指定版本"
+    echo "V2bX install      - 安装 V2bX"
+    echo "V2bX uninstall    - 卸载 V2bX"
+    echo "V2bX version      - 查看 V2bX 版本"
+    echo "------------------------------------------"
+    curl -fsS --max-time 10 "https://api.v-50.me/counter_v2bx" || true
+    # 首次安装询问是否生成配置文件
+    if [[ $first_install == true ]]; then
+        read -rp "检测到你为第一次安装V2bX,是否自动直接生成配置文件？(y/n): " if_generate
+        if [[ $if_generate == [Yy] ]]; then
+            curl -o ./initconfig.sh -Ls https://raw.githubusercontent.com/666speed/V2bX-script/master/initconfig.sh
+            source initconfig.sh
+            rm initconfig.sh -f
+            generate_config_file
+        fi
+    fi
 }
 
-main "$@"
+echo -e "${green}开始安装${plain}"
+install_base
+install_V2bX $1
